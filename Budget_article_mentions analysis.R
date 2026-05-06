@@ -1069,3 +1069,67 @@ modelsummary(
   gof_omit = "IC|Log|Adj|RMSE|AIC|BIC",
   title = "Monthly Budget Mention Regressions"
 )
+
+
+
+
+
+
+
+
+library(ggplot2)
+
+
+
+# Prepare tax effects
+BudgetEffects_plot <- budgeteffects %>%
+  transmute(
+    Date = as.Date(BudgetDate),
+    TaxEffect = abs(Effect)
+  )
+
+# Prepare mentions
+Mentions_plot <- daily_budget_mentions %>%
+  transmute(
+    Date = as.Date(Date),
+    Mentions = N_mentions
+  )
+
+# Merge
+PlotData <- full_join(BudgetEffects_plot, Mentions_plot, by = "Date") %>%
+  arrange(Date)
+
+# Replace missing values with 0
+PlotData <- PlotData %>%
+  mutate(
+    TaxEffect = replace_na(TaxEffect, 0),
+    Mentions = replace_na(Mentions, 0)
+  )
+
+# Standardize
+PlotData <- PlotData %>%
+  mutate(
+    TaxEffect_z = as.numeric(scale(TaxEffect)),
+    Mentions_z  = as.numeric(scale(Mentions))
+  )
+
+# Long format
+PlotData_long <- PlotData %>%
+  select(Date, TaxEffect_z, Mentions_z) %>%
+  pivot_longer(
+    cols = -Date,
+    names_to = "Series",
+    values_to = "Value"
+  )
+
+# Plot
+ggplot(PlotData_long,
+       aes(x = Date, y = Value, color = Series)) +
+  geom_line(linewidth = 0.8) +
+  labs(
+    title = "Standardized Tax Effects and Budget Mentions",
+    x = NULL,
+    y = "Standardized Value (z-score)",
+    color = NULL
+  ) +
+  theme_minimal(base_size = 13)
