@@ -11,6 +11,7 @@ library(zoo)
 library(fuzzyjoin)
 library(purrr)
 library(readr)
+library(modelsummary)
 
 ####################################################################################################################
 # Functions to use:
@@ -269,7 +270,7 @@ layer2_all <- unique(c(layer2_terms, terms))
 
 
 
-
+ARTICLES<- readRDS("~/Research Assistant Project/Newspaperarticles_full_withpunctuation.RDS")
 ################################# Create a window around budgets
 articles<- ARTICLES
 setDT(articles)
@@ -343,7 +344,6 @@ ggplot(effectandarticlescounts) +
 
 
 
-
 #
 allbudget_mentions <- articles
 allbudget_mentions[, Budget_word := stri_detect_regex(Text, pattern_budget)]
@@ -362,12 +362,18 @@ if (length(idx_budget) > 0) {
   }
 }
 allbudget_mentions[, BudgetDiscussed := Budget_word & Layer2_hit]
-daily_budget_mentions <- allbudget_mentions[, .(N_mentions = sum(BudgetDiscussed, na.rm = TRUE)), by = Date]
+allbudget_mentions[, Week := floor_date(Date, unit = "week")]
+allbudget_mentions[, Month := floor_date(Date, unit = "month")]
 
+daily_budget_mentions <- allbudget_mentions[, .(N_mentions = sum(BudgetDiscussed, na.rm = TRUE)), by = Date]
+weekly_budget_mentions <- allbudget_mentions[, .(N_mentions = sum(BudgetDiscussed, na.rm = TRUE)), by = Week]
+monthly_budget_mentions <- allbudget_mentions[, .(N_mentions = sum(BudgetDiscussed, na.rm = TRUE)), by = Month]
+
+
+sum(daily_budget_mentions$N_mentions)/length(articles$Text)
 # fill gaps with 0 (days where no articles appeared)
 all_dates <- data.table(Date = seq(min(daily_budget_mentions$Date), max(daily_budget_mentions$Date), by = "day"))
 budget_dates <- budgeteffects[, .(BudgetDate)]
-
 
 
 
@@ -656,7 +662,7 @@ models_daily <- list(
 
 modelsummary(
   models_daily,
-  output = "DailyRegressions.tex",
+  output = "latex",
   coef_map = coef_map,
   stars = TRUE,
   statistic = "({std.error})",
@@ -676,7 +682,7 @@ models_weekly <- list(
 
 modelsummary(
   models_weekly,
-  output = "WeeklyRegressions.tex",
+  output = "latex",
   coef_map = coef_map,
   stars = TRUE,
   statistic = "({std.error})",
@@ -696,7 +702,7 @@ models_monthly <- list(
 
 modelsummary(
   models_monthly,
-  output = "MonthlyRegressions.tex",
+  output = "latex",
   coef_map = coef_map,
   stars = TRUE,
   statistic = "({std.error})",
@@ -749,8 +755,317 @@ bind_rows(
 
 
 
+############################# Regressions including the tax changes 
+tax_events <- budgeteffects %>%
+  mutate(
+    BudgetDate = as.IDate(BudgetDate),
+    TaxChange = Effect,
+    AbsTaxChange = abs(TaxChange),
+    TaxIncrease = if_else(TaxChange > 0, TaxChange, 0),
+    TaxCut = if_else(TaxChange < 0, abs(TaxChange), 0)
+  ) %>%
+  group_by(BudgetDate) %>%
+  summarise(
+    TaxChange = sum(TaxChange, na.rm = TRUE),
+    AbsTaxChange = sum(AbsTaxChange, na.rm = TRUE),
+    TaxIncrease = sum(TaxIncrease, na.rm = TRUE),
+    TaxCut = sum(TaxCut, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+
+Budget_daily_tax <- all_dates %>%
+  mutate(Date = as.IDate(Date)) %>%
+  left_join(
+    tax_events %>%
+      mutate(
+        daily_dummy = 1
+      ),
+    by = c("Date" = "BudgetDate")
+  ) %>%
+  mutate(
+    daily_dummy = replace_na(daily_dummy, 0),
+    TaxChange = replace_na(TaxChange, 0),
+    AbsTaxChange = replace_na(AbsTaxChange, 0),
+    TaxIncrease = replace_na(TaxIncrease, 0),
+    TaxCut = replace_na(TaxCut, 0)
+  )
+
+# Create lead/lag dummies and corresponding tax-change interaction variables
+for (i in 1:20) {
+  Budget_daily_tax <- Budget_daily_tax %>%
+    mutate(
+      !!paste0("lag", i) := as.integer(lag(daily_dummy, i, default = 0)),
+      !!paste0("lead", i) := as.integer(lead(daily_dummy, i, default = 0)),
+      
+      !!paste0("TaxChange_lag", i) := lag(TaxChange, i, default = 0),
+      !!paste0("TaxChange_lead", i) := lead(TaxChange, i, default = 0),
+      
+      !!paste0("AbsTaxChange_lag", i) := lag(AbsTaxChange, i, default = 0),
+      !!paste0("AbsTaxChange_lead", i) := lead(AbsTaxChange, i, default = 0)
+    )
+}
+
+Budget_daily_tax <- Budget_daily_tax %>%
+  left_join(as.data.frame(daily_budget_mentions), by = "Date") %>%
+  left_join(as.data.frame(daily_total_articles), by = "Date") %>%
+  mutate(
+    N_mentions = replace_na(N_mentions, 0),
+    TotalArticles = replace_na(TotalArticles, 0),
+    log_mentions = log(N_mentions + 1),
+    dlog_mentions = log_mentions - lag(log_mentions),
+    mention_share = if_else(TotalArticles > 0, N_mentions / TotalArticles, NA_real_),
+    Year = year(Date)
+  )
+
+daily_abs_terms <- c(
+  "AbsTaxChange",
+  paste0("AbsTaxChange_lag", 1:20),
+  paste0("AbsTaxChange_lead", 1:20)
+)
+
+reg_daily_log <- lm(as.formula(paste("log_mentions ~", paste(daily_abs_terms, collapse = " + "))), data = Budget_daily_tax)
+summary(reg_daily_abs)
+
+reg_daily_total <- lm(as.formula(paste("N_mentions ~", paste(daily_abs_terms, collapse = " + "))), data = Budget_daily_tax)
+summary(reg_daily_total)
+
+reg_daily_growthrate <- lm(as.formula(paste("dlog_mentions ~", paste(daily_abs_terms, collapse = " + "))), data = Budget_daily_tax)
+summary(reg_daily_growthrate)
+
+reg_daily_share <- lm(as.formula(paste("mention_share ~", paste(daily_abs_terms, collapse = " + "))), data = Budget_daily_tax)
+summary(reg_daily_share)
+
+
+
+
+#################### Weekly
+weekly_tax_events <- tax_events %>%
+  mutate(Week = floor_date(BudgetDate, unit = "week")) %>%
+  group_by(Week) %>%
+  summarise(
+    TaxChange = sum(TaxChange, na.rm = TRUE),
+    AbsTaxChange = sum(AbsTaxChange, na.rm = TRUE),
+    TaxIncrease = sum(TaxIncrease, na.rm = TRUE),
+    TaxCut = sum(TaxCut, na.rm = TRUE),
+    weekly_dummy = 1,
+    .groups = "drop"
+  )
+
+Budget_weekly_tax <- all_weeks %>%
+  mutate(Week = as.Date(Week)) %>%
+  left_join(weekly_tax_events, by = "Week") %>%
+  mutate(
+    weekly_dummy = replace_na(weekly_dummy, 0),
+    TaxChange = replace_na(TaxChange, 0),
+    AbsTaxChange = replace_na(AbsTaxChange, 0),
+    TaxIncrease = replace_na(TaxIncrease, 0),
+    TaxCut = replace_na(TaxCut, 0)
+  )
+
+for (i in 1:8) {
+  Budget_weekly_tax <- Budget_weekly_tax %>%
+    mutate(
+      !!paste0("TaxChange_lag", i) := lag(TaxChange, i, default = 0),
+      !!paste0("TaxChange_lead", i) := lead(TaxChange, i, default = 0),
+      !!paste0("AbsTaxChange_lag", i) := lag(AbsTaxChange, i, default = 0),
+      !!paste0("AbsTaxChange_lead", i) := lead(AbsTaxChange, i, default = 0),
+      !!paste0("TaxIncrease_lag", i) := lag(TaxIncrease, i, default = 0),
+      !!paste0("TaxIncrease_lead", i) := lead(TaxIncrease, i, default = 0),
+      !!paste0("TaxCut_lag", i) := lag(TaxCut, i, default = 0),
+      !!paste0("TaxCut_lead", i) := lead(TaxCut, i, default = 0)
+    )
+}
+
+Budget_weekly_tax <- Budget_weekly_tax %>%
+  left_join(weekly_budget_mentions, by = "Week") %>%
+  left_join(weekly_total_articles, by = "Week") %>%
+  mutate(
+    N_mentions = replace_na(N_mentions, 0),
+    TotalArticles = replace_na(TotalArticles, 0),
+    log_mentions = log(N_mentions + 1),
+    dlog_mentions = log_mentions - lag(log_mentions),
+    mention_share = if_else(TotalArticles > 0, N_mentions / TotalArticles, NA_real_)
+    )
+
+weekly_abs_terms <- c(
+  "AbsTaxChange",
+  paste0("AbsTaxChange_lag", 1:8),
+  paste0("AbsTaxChange_lead", 1:8)
+)
+
+
+reg_weekly_log <- lm(as.formula(paste("log_mentions ~", paste(weekly_abs_terms, collapse = " + "))), data = Budget_weekly_tax)
+summary(reg_weekly_log)
+
+reg_weekly_total <- lm(as.formula(paste("N_mentions ~", paste(weekly_abs_terms, collapse = " + "))), data = Budget_weekly_tax)
+summary(reg_weekly_total)
+
+reg_weekly_growthrate <- lm(as.formula(paste("dlog_mentions ~", paste(weekly_abs_terms, collapse = " + "))), data = Budget_weekly_tax)
+summary(reg_weekly_growthrate)
+
+reg_weekly_share <- lm(as.formula(paste("mention_share ~", paste(weekly_abs_terms, collapse = " + "))), data = Budget_weekly_tax)
+summary(reg_weekly_share)
 
 
 
 
 
+# Monthly
+monthly_tax_events <- tax_events %>%
+  mutate(Month = floor_date(BudgetDate, unit = "month")) %>%
+  group_by(Month) %>%
+  summarise(
+    TaxChange = sum(TaxChange, na.rm = TRUE),
+    AbsTaxChange = sum(AbsTaxChange, na.rm = TRUE),
+    TaxIncrease = sum(TaxIncrease, na.rm = TRUE),
+    TaxCut = sum(TaxCut, na.rm = TRUE),
+    monthly_dummy = 1,
+    .groups = "drop"
+  )
+
+Budget_monthly_tax <- all_months %>%
+  mutate(Month = as.Date(Month)) %>%
+  left_join(monthly_tax_events, by = "Month") %>%
+  mutate(
+    monthly_dummy = replace_na(monthly_dummy, 0),
+    TaxChange = replace_na(TaxChange, 0),
+    AbsTaxChange = replace_na(AbsTaxChange, 0),
+    TaxIncrease = replace_na(TaxIncrease, 0),
+    TaxCut = replace_na(TaxCut, 0)
+  )
+
+for (i in 1:6) {
+  Budget_monthly_tax <- Budget_monthly_tax %>%
+    mutate(
+      !!paste0("TaxChange_lag", i) := lag(TaxChange, i, default = 0),
+      !!paste0("TaxChange_lead", i) := lead(TaxChange, i, default = 0),
+      !!paste0("AbsTaxChange_lag", i) := lag(AbsTaxChange, i, default = 0),
+      !!paste0("AbsTaxChange_lead", i) := lead(AbsTaxChange, i, default = 0),
+      !!paste0("TaxIncrease_lag", i) := lag(TaxIncrease, i, default = 0),
+      !!paste0("TaxIncrease_lead", i) := lead(TaxIncrease, i, default = 0),
+      !!paste0("TaxCut_lag", i) := lag(TaxCut, i, default = 0),
+      !!paste0("TaxCut_lead", i) := lead(TaxCut, i, default = 0)
+    )
+}
+
+Budget_monthly_tax <- Budget_monthly_tax %>%
+  left_join(monthly_budget_mentions, by = "Month") %>%
+  left_join(monthly_total_articles, by = "Month") %>%
+  mutate(
+    N_mentions = replace_na(N_mentions, 0),
+    TotalArticles = replace_na(TotalArticles, 0),
+    log_mentions = log(N_mentions + 1),
+    dlog_mentions = log_mentions - lag(log_mentions),
+    mention_share = if_else(TotalArticles > 0, N_mentions / TotalArticles, NA_real_),
+    MonthFE = factor(month(Month))
+  )
+
+monthly_tax_terms <- c(
+  "TaxChange",
+  paste0("TaxChange_lag", 1:6),
+  paste0("TaxChange_lead", 1:6)
+)
+
+reg_monthly_log <- lm(as.formula(paste("log_mentions ~", paste(monthly_tax_terms, collapse = " + "))), data = Budget_monthly_tax)
+summary(reg_monthly_log)
+
+reg_monthly_total <- lm(as.formula(paste("N_mentions ~", paste(monthly_tax_terms, collapse = " + "))), data = Budget_monthly_tax)
+summary(reg_monthly_total)
+
+reg_monthly_growthrate <- lm(as.formula(paste("dlog_mentions ~", paste(monthly_tax_terms, collapse = " + "))), data = Budget_monthly_tax)
+summary(reg_monthly_growthrate)
+
+reg_monthly_share <- lm(as.formula(paste("mention_share ~", paste(monthly_tax_terms, collapse = " + "))), data = Budget_monthly_tax)
+summary(reg_monthly_share)
+
+coef_map_tax <- c(
+  "AbsTaxChange" = "Absolute Tax Change"
+)
+
+# Add lag labels
+for(i in 1:20){
+  coef_map_tax[paste0("AbsTaxChange_lag", i)] <- paste("Lag", i)
+}
+
+# Add lead labels
+for(i in 1:20){
+  coef_map_tax[paste0("AbsTaxChange_lead", i)] <- paste("Lead", i)
+}
+
+coef_map_tax2 <- c(
+  "TaxChange" = "Tax Change"
+)
+
+# Add lag labels
+for(i in 1:20){
+  coef_map_tax2[paste0("TaxChange_lag", i)] <- paste("Lag", i)
+}
+
+# Add lead labels
+for(i in 1:20){
+  coef_map_tax2[paste0("TaxChange_lead", i)] <- paste("Lead", i)
+}
+
+# -----------------------------------------
+# DAILY TABLE
+# -----------------------------------------
+
+models_daily <- list(
+  "Total Mentions" = reg_daily_total,
+  "Log of Mentions" = reg_daily_log,
+  "Growth Rate"    = reg_daily_growthrate,
+  "Mention Share"  = reg_daily_share
+)
+
+modelsummary(
+  models_daily,
+  output = "latex",
+  stars = TRUE,
+  coef_map= coef_map_tax,
+  statistic = "({std.error})",
+  gof_omit = "IC|Log|Adj|RMSE|AIC|BIC",
+  title = "Daily Budget Mention Regressions"
+)
+
+# -----------------------------------------
+# WEEKLY TABLE
+# -----------------------------------------
+
+models_weekly <- list(
+  "Total Mentions" = reg_weekly_total,
+  "Log of Mentions" = reg_weekly_log,
+  "Growth Rate"    = reg_weekly_growthrate,
+  "Mention Share"  = reg_weekly_share
+  )
+
+modelsummary(
+  models_weekly,
+  output = "latex",
+  coef_map = coef_map_tax,
+  stars = TRUE,
+  statistic = "({std.error})",
+  gof_omit = "IC|Log|Adj|RMSE|AIC|BIC",
+  title = "Weekly Budget Mention Regressions"
+)
+
+# -----------------------------------------
+# MONTHLY TABLE
+# -----------------------------------------
+
+models_monthly <- list(
+  "Total Mentions" = reg_monthly_total,
+  "Log of Mentions" = reg_monthly_log,
+  "Growth Rate"    = reg_monthly_growthrate,
+  "Mention Share"  = reg_monthly_share
+)
+
+modelsummary(
+  models_monthly,
+  output = "latex",
+  coef_map = coef_map_tax2,
+  stars = TRUE,
+  statistic = "({std.error})",
+  gof_omit = "IC|Log|Adj|RMSE|AIC|BIC",
+  title = "Monthly Budget Mention Regressions"
+)
